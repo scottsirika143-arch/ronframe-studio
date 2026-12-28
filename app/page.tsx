@@ -1,277 +1,496 @@
-"use client";
+﻿"use client";
 
-import { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+type TabId = "image" | "tts" | "video";
 
 const DAILY_LIMIT = 10;
-const STORAGE_KEY = "ronframe_daily_usage";
-const DEFAULT_BG =
-  "https://image.pollinations.ai/prompt/abstract%20emerald%20and%20obsidian%20liquid%20glass%20waves%2C%20dramatic%20studio%20lighting%2C%20minimalist?width=1920&height=1080&seed=404&nologo=true";
+const QUOTA_STORAGE_KEY = "ronframe_daily_quota_v1";
+
+interface QuotaState {
+  date: string;
+  used: number;
+}
+
+function getTodayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function hashSeed(input: string, seed: number): number {
+  let h = (seed ^ 0x9e3779b9) >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h || 1;
+}
+
+function renderCanvasFrame(
+  canvas: HTMLCanvasElement,
+  prompt: string,
+  seed: number
+): void {
+  const width = 1080;
+  const height = 1920;
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const h = hashSeed(prompt, seed);
+  const hueShift = (h % 28) - 14;
+
+  const bg = ctx.createLinearGradient(0, 0, width * 0.25, height);
+  bg.addColorStop(0, "#040807");
+  bg.addColorStop(0.45, `hsl(${160 + hueShift}, 55%, 8%)`);
+  bg.addColorStop(1, "#020404");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  const glow1 = ctx.createRadialGradient(
+    width * 0.5,
+    height * 0.34,
+    40,
+    width * 0.5,
+    height * 0.34,
+    780
+  );
+  glow1.addColorStop(0, "rgba(16, 185, 129, 0.28)");
+  glow1.addColorStop(0.55, "rgba(6, 78, 59, 0.12)");
+  glow1.addColorStop(1, "rgba(2, 6, 5, 0)");
+  ctx.fillStyle = glow1;
+  ctx.fillRect(0, 0, width, height);
+
+  const monolithW = 360 + (h % 90);
+  const monolithH = 980;
+  const monolithX = (width - monolithW) / 2;
+  const monolithY = height * 0.27;
+
+  const monolithGrad = ctx.createLinearGradient(
+    monolithX,
+    monolithY,
+    monolithX + monolithW,
+    monolithY + monolithH
+  );
+  monolithGrad.addColorStop(0, "rgba(226, 232, 240, 0.16)");
+  monolithGrad.addColorStop(0.35, "rgba(15, 23, 42, 0.85)");
+  monolithGrad.addColorStop(1, "rgba(2, 6, 23, 0.96)");
+  ctx.fillStyle = monolithGrad;
+  ctx.fillRect(monolithX, monolithY, monolithW, monolithH);
+
+  ctx.strokeStyle = "rgba(110, 231, 183, 0.35)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(monolithX + 2, monolithY);
+  ctx.lineTo(monolithX + 2, monolithY + monolithH);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(209, 250, 229, 0.09)";
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i < 140; i += 1) {
+    const rx = ((h * (i + 13) * 7919) % width + width) % width;
+    const ry = ((h * (i + 29) * 104729) % height + height) % height;
+    const len = 70 + (i % 110);
+    ctx.beginPath();
+    ctx.moveTo(rx, ry);
+    ctx.lineTo(rx - 6, ry + len);
+    ctx.stroke();
+  }
+
+  const vignette = ctx.createRadialGradient(
+    width / 2,
+    height / 2,
+    width * 0.25,
+    width / 2,
+    height / 2,
+    height * 0.65
+  );
+  vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
+  vignette.addColorStop(1, "rgba(0, 0, 0, 0.72)");
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.fillStyle = "rgba(2, 6, 23, 0.72)";
+  ctx.fillRect(72, height - 290, width - 144, 170);
+  ctx.strokeStyle = "rgba(52, 211, 153, 0.3)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(72, height - 290, width - 144, 170);
+
+  ctx.fillStyle = "#a7f3d0";
+  ctx.font = "600 26px system-ui, -apple-system, sans-serif";
+  ctx.fillText("RONFRAME STUDIO  •  9:16 FRAME", 108, height - 234);
+
+  ctx.fillStyle = "#f1f5f9";
+  ctx.font = "400 32px system-ui, -apple-system, sans-serif";
+  const words = prompt.split(/\s+/);
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width > width - 216) {
+      if (current) lines.push(current);
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) lines.push(current);
+  lines.slice(0, 2).forEach((line, idx) => {
+    ctx.fillText(line, 108, height - 182 + idx * 42);
+  });
+}
 
 export default function Home() {
-  const [tab, setTab] = useState<"image" | "voice" | "video">("image");
-
-  // Image Generator state
+  const [activeTab, setActiveTab] = useState<TabId>("image");
   const [prompt, setPrompt] = useState(
     "cinematic dark stoic statue in rain, dramatic lighting, 9:16 vertical"
   );
+  const [quota, setQuota] = useState<QuotaState>({
+    date: "",
+    used: 0,
+  });
+  const [isGenerating, setIsGenerating] = useState(false);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [bgUrl, setBgUrl] = useState<string>(DEFAULT_BG);
-  const [loadingImg, setLoadingImg] = useState(false);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Daily free usage state
-  const [imagesLeft, setImagesLeft] = useState<number>(DAILY_LIMIT);
-
-  // TTS state
-  const [text, setText] = useState(
-    "Discipline is choosing between what you want now and what you want most."
+  const [script, setScript] = useState(
+    "Discipline is choosing what matters most over what feels easiest right now."
   );
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [selectedVoice, setSelectedVoice] = useState<string>("");
-  const [speaking, setSpeaking] = useState(false);
+  const [rate, setRate] = useState(0.95);
+  const [pitch, setPitch] = useState(0.9);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    const syncUsage = () => {
-      const today = new Date().toISOString().split("T")[0];
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
       try {
-        const saved = localStorage.getItem(STORAGE_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (parsed.date === today && typeof parsed.count === "number") {
-            setImagesLeft(Math.max(0, DAILY_LIMIT - parsed.count));
-            return;
-          }
+        const today = getTodayKey();
+        const raw = window.localStorage.getItem(QUOTA_STORAGE_KEY);
+        if (!raw) {
+          const fresh = { date: today, used: 0 };
+          window.localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(fresh));
+          setQuota(fresh);
+          return;
         }
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({ date: today, count: 0 })
-        );
-        setImagesLeft(DAILY_LIMIT);
+        const parsed = JSON.parse(raw) as QuotaState;
+        if (parsed.date !== today) {
+          const reset = { date: today, used: 0 };
+          window.localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(reset));
+          setQuota(reset);
+        } else {
+          setQuota({
+            date: today,
+            used: Math.min(DAILY_LIMIT, Math.max(0, Number(parsed.used) || 0)),
+          });
+        }
       } catch {
-        setImagesLeft(DAILY_LIMIT);
+        // Ignore storage access errors
       }
+    });
+    return () => {
+      active = false;
     };
-
-    queueMicrotask(syncUsage);
   }, []);
 
   useEffect(() => {
-    const loadVoices = () => {
-      const available = window.speechSynthesis.getVoices();
-      setVoices(available);
-      if (available.length > 0 && !selectedVoice) {
-        setSelectedVoice(available[0].name);
+    return () => {
+      if (imageUrl && imageUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(imageUrl);
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
       }
     };
-    loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
-  }, [selectedVoice]);
+  }, [imageUrl]);
 
-  const handleGenerateImage = () => {
-    if (!prompt.trim() || imagesLeft <= 0) return;
+  const remaining = useMemo(
+    () => Math.max(0, DAILY_LIMIT - quota.used),
+    [quota.used]
+  );
 
-    setLoadingImg(true);
-    const seed = Math.floor(Math.random() * 100000);
-    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(
-      prompt
-    )}?width=768&height=1344&seed=${seed}&nologo=true`;
-    setImageUrl(url);
-    setBgUrl(url);
-
-    const today = new Date().toISOString().split("T")[0];
-    const newLeft = Math.max(0, imagesLeft - 1);
-    setImagesLeft(newLeft);
+  const consumeQuota = (): boolean => {
+    const today = getTodayKey();
+    const baseUsed = quota.date === today ? quota.used : 0;
+    const currentRemaining = Math.max(0, DAILY_LIMIT - baseUsed);
+    if (currentRemaining <= 0) {
+      setErrorMsg("Daily free limit reached (10 / 10 used today).");
+      return false;
+    }
+    const next: QuotaState = { date: today, used: baseUsed + 1 };
+    setQuota(next);
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ date: today, count: DAILY_LIMIT - newLeft })
+      window.localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+    return true;
+  };
+
+  const handleGenerateImage = async () => {
+    setErrorMsg(null);
+    setStatusNote(null);
+
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) {
+      setErrorMsg("Enter a prompt before generating.");
+      return;
+    }
+    if (!consumeQuota()) return;
+
+    setIsGenerating(true);
+    const seed = Math.floor(Math.random() * 1_000_000);
+
+    try {
+      const res = await fetch("/api/generate-image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: cleanPrompt, seed }),
+      });
+
+      const contentType = res.headers.get("content-type") || "";
+      if (res.ok && contentType.startsWith("image/")) {
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        if (imageUrl && imageUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(imageUrl);
+        }
+        setImageUrl(objectUrl);
+        setStatusNote("Generated via Hugging Face (no watermark).");
+        return;
+      }
+
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        throw new Error("Canvas unavailable.");
+      }
+      renderCanvasFrame(canvas, cleanPrompt, seed);
+      const dataUrl = canvas.toDataURL("image/png");
+      if (imageUrl && imageUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(imageUrl);
+      }
+      setImageUrl(dataUrl);
+      setStatusNote(
+        "Rendered clean 9:16 studio frame locally (add HF_TOKEN in Vercel for AI diffusion)."
       );
     } catch {
-      // ignore storage errors
+      setErrorMsg("Could not generate frame. Please try again.");
+    } finally {
+      setIsGenerating(false);
     }
   };
 
+  const handleDownload = () => {
+    if (!imageUrl) return;
+    const link = document.createElement("a");
+    link.href = imageUrl;
+    link.download = `ronframe-9x16-${Date.now()}.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
   const handleSpeak = () => {
-    if (!text.trim()) return;
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setErrorMsg("Speech synthesis is not supported in this browser.");
+      return;
+    }
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    const match = voices.find((v) => v.name === selectedVoice);
-    if (match) utterance.voice = match;
-    utterance.rate = 0.92;
-    utterance.pitch = 0.95;
-    utterance.onstart = () => setSpeaking(true);
-    utterance.onend = () => setSpeaking(false);
+    const utterance = new SpeechSynthesisUtterance(script);
+    utterance.rate = rate;
+    utterance.pitch = pitch;
+    utterance.onstart = () => setIsSpeaking(true);
+    utterance.onend = () => setIsSpeaking(false);
+    utterance.onerror = () => setIsSpeaking(false);
     window.speechSynthesis.speak(utterance);
   };
 
+  const handleStopSpeak = () => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+  };
+
   return (
-    <main
-      suppressHydrationWarning
-      className="relative min-h-screen overflow-hidden bg-slate-950 text-slate-100 px-4 py-10"
-    >
-      {/* Dynamic Animated Background Image */}
-      <div className="pointer-events-none fixed inset-0 overflow-hidden">
-        <img
-          src={bgUrl}
-          alt=""
-          aria-hidden="true"
-          onError={() => setBgUrl(DEFAULT_BG)}
-          className="h-full w-full object-cover opacity-40 blur-sm animate-ken-burns transition-all duration-700"
-        />
-      </div>
+    <main className="relative min-h-screen overflow-hidden bg-slate-950 text-slate-100 px-4 py-10">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_50%_20%,rgba(16,185,129,0.22),transparent_55%),linear-gradient(180deg,#020605_0%,#051b14_50%,#020605_100%)]"
+      />
 
-      {/* Atmospheric Gradient & Emerald Tint Scrim */}
-      <div className="pointer-events-none fixed inset-0 bg-gradient-to-b from-slate-950/75 via-emerald-950/35 to-slate-950/90" />
+      <canvas ref={canvasRef} className="hidden" />
 
-      <div className="relative z-10 max-w-3xl mx-auto">
+      <div className="relative z-10 mx-auto max-w-3xl">
         <header className="mb-8 text-center">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-medium tracking-wide mb-3 backdrop-blur-md">
+          <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-xs font-medium tracking-wide text-emerald-300 backdrop-blur-md">
             Creator Suite v1
           </div>
-          <h1 className="text-3xl sm:text-4xl font-bold tracking-tight uppercase drop-shadow">
+          <h1 className="text-3xl font-bold uppercase tracking-tight drop-shadow sm:text-4xl">
             ronFrame Studio
           </h1>
-          <p className="text-slate-300 mt-2 text-sm">
-            Generate AI visuals &amp; multi-voice scripts directly in your browser.
+          <p className="mt-2 text-sm text-slate-300">
+            Generate watermark-free 9:16 visuals &amp; voiceover scripts in your browser.
           </p>
         </header>
 
-        {/* Tabs */}
-        <div className="flex gap-2 mb-6 bg-slate-900/70 backdrop-blur-xl p-1.5 rounded-2xl border border-white/10 shadow-2xl">
+        <div className="mb-6 flex gap-2 rounded-2xl border border-white/10 bg-slate-900/70 p-1.5 shadow-2xl backdrop-blur-xl">
           <button
-            onClick={() => setTab("image")}
-            className={`flex-1 py-2.5 rounded-xl text-sm font-medium transition ${
-              tab === "image"
+            type="button"
+            onClick={() => setActiveTab("image")}
+            className={`flex-1 rounded-xl py-2.5 text-sm font-medium transition ${
+              activeTab === "image"
                 ? "bg-emerald-600 text-white shadow-lg shadow-emerald-950/60"
-                : "text-slate-300 hover:text-white hover:bg-white/5"
+                : "text-slate-300 hover:bg-white/5 hover:text-white"
             }`}
           >
             Image Generator
           </button>
           <button
-            onClick={() => setTab("voice")}
-            className={`flex-1 py-2.5 rounded-xl text-sm font-medium transition ${
-              tab === "voice"
+            type="button"
+            onClick={() => setActiveTab("tts")}
+            className={`flex-1 rounded-xl py-2.5 text-sm font-medium transition ${
+              activeTab === "tts"
                 ? "bg-emerald-600 text-white shadow-lg shadow-emerald-950/60"
-                : "text-slate-300 hover:text-white hover:bg-white/5"
+                : "text-slate-300 hover:bg-white/5 hover:text-white"
             }`}
           >
             Voiceover (TTS)
           </button>
           <button
-            onClick={() => setTab("video")}
-            className={`flex-1 py-2.5 rounded-xl text-sm font-medium transition ${
-              tab === "video"
+            type="button"
+            onClick={() => setActiveTab("video")}
+            className={`flex-1 rounded-xl py-2.5 text-sm font-medium transition ${
+              activeTab === "video"
                 ? "bg-emerald-600 text-white shadow-lg shadow-emerald-950/60"
-                : "text-slate-300 hover:text-white hover:bg-white/5"
+                : "text-slate-300 hover:bg-white/5 hover:text-white"
             }`}
           >
             Image-to-Video
           </button>
         </div>
 
-        {/* Image Generator Panel */}
-        {tab === "image" && (
-          <section className="bg-slate-900/70 backdrop-blur-xl border border-white/10 rounded-3xl p-6 space-y-4 shadow-2xl">
+        {activeTab === "image" && (
+          <section className="space-y-4 rounded-3xl border border-white/10 bg-slate-900/70 p-6 shadow-2xl backdrop-blur-xl">
             <div className="flex items-center justify-between gap-2">
-              <label className="block text-sm font-medium text-slate-200">
+              <label
+                htmlFor="prompt-input"
+                className="block text-sm font-medium text-slate-200"
+              >
                 Image Prompt (9:16 Vertical)
               </label>
-              <span className="text-xs px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/25 text-emerald-300 font-medium">
-                {imagesLeft} / {DAILY_LIMIT} free today
+              <span className="rounded-full border border-emerald-400/25 bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300">
+                {remaining} / {DAILY_LIMIT} free today
               </span>
             </div>
 
             <textarea
+              id="prompt-input"
+              rows={3}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              rows={3}
-              className="w-full bg-slate-950/75 border border-white/10 rounded-2xl p-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/70"
               placeholder="Describe the image you want to generate..."
+              className="w-full rounded-2xl border border-white/10 bg-slate-950/75 p-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/70 focus:outline-none"
             />
 
             <button
+              type="button"
+              disabled={isGenerating || remaining <= 0}
               onClick={handleGenerateImage}
-              disabled={imagesLeft <= 0 || loadingImg}
-              className={`w-full py-3.5 rounded-2xl font-semibold text-sm transition ${
-                imagesLeft <= 0
-                  ? "bg-slate-800/80 text-slate-500 cursor-not-allowed border border-white/5"
-                  : "bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-950/50"
-              }`}
+              className="w-full rounded-2xl bg-emerald-600 py-3.5 text-sm font-semibold text-white shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {imagesLeft <= 0
-                ? "Daily Free Limit Reached — Come Back Tomorrow"
-                : loadingImg
-                ? "Generating..."
-                : "Generate Image (Free)"}
+              {isGenerating ? "Generating Frame..." : "Generate Image (Free)"}
             </button>
 
+            {errorMsg && (
+              <p className="rounded-xl border border-red-400/30 bg-red-950/40 px-4 py-2.5 text-xs text-red-200">
+                {errorMsg}
+              </p>
+            )}
+
+            {statusNote && (
+              <p className="text-xs text-emerald-300/90">{statusNote}</p>
+            )}
+
             {imageUrl && (
-              <div className="pt-4 space-y-3">
-                <img
-                  src={imageUrl}
-                  alt={prompt}
-                  onLoad={() => setLoadingImg(false)}
-                  onError={() => setLoadingImg(false)}
-                  className="w-full max-w-sm mx-auto rounded-2xl border border-white/15 shadow-2xl"
-                />
-                <div className="text-center">
-                  <a
-                    href={imageUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    download="ronframe-image.png"
-                    className="inline-block px-5 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-sm font-medium transition"
-                  >
-                    Open / Download HD
-                  </a>
+              <div className="space-y-3 pt-2">
+                <div className="mx-auto aspect-[9/16] max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-slate-950">
+                  <img
+                    src={imageUrl}
+                    alt={prompt}
+                    className="h-full w-full object-cover"
+                  />
                 </div>
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="w-full rounded-2xl border border-emerald-400/30 bg-emerald-500/15 py-3 text-sm font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                >
+                  Open / Download HD (PNG)
+                </button>
               </div>
             )}
           </section>
         )}
 
-        {/* Voiceover Panel */}
-        {tab === "voice" && (
-          <section className="bg-slate-900/70 backdrop-blur-xl border border-white/10 rounded-3xl p-6 space-y-4 shadow-2xl">
-            <label className="block text-sm font-medium text-slate-200">
-              Select Voice
-            </label>
-            <select
-              value={selectedVoice}
-              onChange={(e) => setSelectedVoice(e.target.value)}
-              className="w-full bg-slate-950/75 border border-white/10 rounded-2xl p-3.5 text-sm text-slate-100 focus:outline-none focus:border-emerald-400/70"
+        {activeTab === "tts" && (
+          <section className="space-y-4 rounded-3xl border border-white/10 bg-slate-900/70 p-6 shadow-2xl backdrop-blur-xl">
+            <label
+              htmlFor="tts-input"
+              className="block text-sm font-medium text-slate-200"
             >
-              {voices.map((v) => (
-                <option key={v.name} value={v.name}>
-                  {v.name} ({v.lang})
-                </option>
-              ))}
-            </select>
-
-            <label className="block text-sm font-medium text-slate-200">
-              Script Text
+              Voiceover Script
             </label>
             <textarea
-              value={text}
-              onChange={(e) => setText(e.target.value)}
+              id="tts-input"
               rows={4}
-              className="w-full bg-slate-950/75 border border-white/10 rounded-2xl p-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/70"
-              placeholder="Paste your voiceover script..."
+              value={script}
+              onChange={(e) => setScript(e.target.value)}
+              className="w-full rounded-2xl border border-white/10 bg-slate-950/75 p-3.5 text-sm text-slate-100 focus:border-emerald-400/70 focus:outline-none"
             />
-
+            <div className="grid grid-cols-2 gap-4 text-xs text-slate-300">
+              <label className="space-y-1">
+                <span>Speed: {rate.toFixed(2)}x</span>
+                <input
+                  type="range"
+                  min={0.6}
+                  max={1.4}
+                  step={0.05}
+                  value={rate}
+                  onChange={(e) => setRate(Number(e.target.value))}
+                  className="w-full accent-emerald-500"
+                />
+              </label>
+              <label className="space-y-1">
+                <span>Pitch: {pitch.toFixed(2)}</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={1.5}
+                  step={0.05}
+                  value={pitch}
+                  onChange={(e) => setPitch(Number(e.target.value))}
+                  className="w-full accent-emerald-500"
+                />
+              </label>
+            </div>
             <div className="flex gap-3">
               <button
+                type="button"
                 onClick={handleSpeak}
-                className="flex-1 py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm transition shadow-lg shadow-emerald-950/50"
+                disabled={isSpeaking}
+                className="flex-1 rounded-2xl bg-emerald-600 py-3 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
               >
-                {speaking ? "Speaking..." : "Generate & Play Voice"}
+                {isSpeaking ? "Playing..." : "Play Voiceover"}
               </button>
               <button
-                onClick={() => {
-                  window.speechSynthesis.cancel();
-                  setSpeaking(false);
-                }}
-                className="px-5 py-3.5 rounded-2xl bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-sm font-medium transition"
+                type="button"
+                onClick={handleStopSpeak}
+                className="rounded-2xl border border-white/15 bg-slate-800 px-5 py-3 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
               >
                 Stop
               </button>
@@ -279,23 +498,17 @@ export default function Home() {
           </section>
         )}
 
-        {/* Image-to-Video Panel (Credit-Locked) */}
-        {tab === "video" && (
-          <section className="bg-slate-900/70 backdrop-blur-xl border border-white/10 rounded-3xl p-6 text-center space-y-4 shadow-2xl">
-            <div className="inline-block px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/25 text-emerald-300 text-xs font-medium uppercase tracking-wider">
-              Pro Credits
-            </div>
-            <h2 className="text-xl font-semibold">Image-to-Video Engine</h2>
-            <p className="text-slate-300 text-sm max-w-md mx-auto">
-              Turn any generated 9:16 visual into a cinematic moving clip for
-              TikTok, Reels, and Shorts. Credit packs unlock soon.
+        {activeTab === "video" && (
+          <section className="space-y-3 rounded-3xl border border-white/10 bg-slate-900/70 p-6 text-center shadow-2xl backdrop-blur-xl">
+            <span className="inline-block rounded-full border border-amber-400/30 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-300">
+              Locked - Coming Soon
+            </span>
+            <h2 className="text-lg font-semibold text-slate-100">
+              Image-to-Video Export
+            </h2>
+            <p className="text-sm text-slate-400">
+              9:16 motion rendering is queued for v2 after voiceover sync.
             </p>
-            <button
-              disabled
-              className="px-6 py-3 rounded-2xl bg-slate-800/80 text-slate-500 border border-white/5 text-sm font-medium cursor-not-allowed"
-            >
-              Credits Coming Soon
-            </button>
           </section>
         )}
       </div>
