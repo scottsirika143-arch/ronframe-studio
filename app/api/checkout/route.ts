@@ -10,9 +10,9 @@ const WHOP_URLS: Record<string, string> = {
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => ({}));
   const packId = String(body?.packId ?? "starter_50");
-  const url = WHOP_URLS[packId];
-  if (!url) {
-    return NextResponse.json({ error: "Checkout URL not configured for pack." }, { status: 503 });
-  }
+  const email = String(body?.email ?? "").trim();
+  const baseUrl = WHOP_URLS[packId];
+  if (!baseUrl) return NextResponse.json({ error: "Checkout URL not configured for pack." }, { status: 503 });
+  const url = email ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}email=${encodeURIComponent(email)}` : baseUrl;
   return NextResponse.json({ url, provider: "whop" });
 }
